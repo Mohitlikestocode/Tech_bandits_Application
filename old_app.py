@@ -1,0 +1,349 @@
+"""
+Flight Disruption Recovery Assistant - Streamlit UI
+
+Fast, intelligent Streamlit chat app for finding alternative flights during cancellations.
+"""
+
+import streamlit as st
+import sqlite3
+import os
+from datetime import datetime
+from typing import List, Dict, Tuple
+import logging
+
+from database import setup_database, get_all_flights, sync_live_planes_to_db
+from agent import FlightDisruptionAgent
+from utils import format_flight_display, risk_label, calculate_weather_score
+
+# Compatibility for different Streamlit versions
+def rerun():
+    """Trigger app rerun - compatible with different Streamlit versions."""
+    try:
+        st.rerun()
+    except AttributeError:
+        st.experimental_rerun()
+
+# Configure page
+st.set_page_config(
+    page_title="✈️ Flight Recovery Assistant",
+    page_icon="✈️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Initialize session state
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "agent" not in st.session_state:
+    st.session_state.agent = None
+
+if "last_ranked_flights" not in st.session_state:
+    st.session_state.last_ranked_flights = []
+
+if "explanations" not in st.session_state:
+    st.session_state.explanations = {}
+
+if "why_expanded" not in st.session_state:
+    st.session_state.why_expanded = {}
+
+if "data_source_filter" not in st.session_state:
+    st.session_state.data_source_filter = "Live Only"
+
+
+@st.cache_resource
+def initialize_app():
+    """Initialize database and agent (cached for performance)."""
+    setup_database()
+    agent = FlightDisruptionAgent()
+    return agent
+
+
+@st.cache_data
+def load_flight_count(db_mtime: float, data_source_filter: str = "All"):
+    """Cache flight count for stats."""
+    try:
+        conn = sqlite3.connect("flights.db")
+        cursor = conn.cursor()
+        
+        # Filter by data source
+        if data_source_filter == "Live Only":
+            cursor.execute("SELECT COUNT(*) FROM flights WHERE data_source='opensky'")
+        elif data_source_filter == "Fake Only":
+            cursor.execute("SELECT COUNT(*) FROM flights WHERE data_source='fake'")
+        else:  # All
+            cursor.execute("SELECT COUNT(*) FROM flights")
+        
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+    except:
+        return 0
+
+
+def _looks_like_flight_list(content: str) -> bool:
+    """Detect old duplicated flight lists in assistant messages."""
+    if not content:
+        return False
+    markers = ["✈️", "Seats:", "Weather Risk:", "Delay Risk:", "Price:"]
+    return any(marker in content for marker in markers)
+
+
+def render_chat_message(role: str, content: str, is_response: bool = False):
+    """Render a chat message."""
+    with st.chat_message(role, avatar="👤" if role == "user" else "🤖"):
+        if is_response:
+            st.markdown(content)
+        else:
+            st.write(content)
+
+
+def render_flight_with_explanation(flight: Dict, explanation: str, flight_id: str, unique_id: str = None):
+    """Render flight card with 'Why this flight?' button.
+    
+    Args:
+        flight: Flight data dict
+        explanation: Ranking explanation text
+        flight_id: Flight identifier
+        unique_id: Unique identifier for this render (to avoid duplicate keys across messages)
+    """
+    if unique_id is None:
+        unique_id = flight_id
+    
+    with st.container():
+        # Flight info
+        st.markdown(format_flight_display(flight))
+        
+        # Why this flight button with unique key
+        col1, col2 = st.columns([0.3, 0.7])
+        with col1:
+            if st.button(
+                "💡 Why this flight?",
+                key=f"why_{unique_id}",
+                use_container_width=True
+            ):
+                st.session_state.why_expanded[unique_id] = not st.session_state.why_expanded.get(unique_id, False)
+        
+        # Show explanation if expanded
+        if st.session_state.why_expanded.get(unique_id, False):
+            with col2:
+                st.info(explanation)
+
+
+def render_disruption_mode():
+    """Render the disruption mode input section."""
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🚨 DISRUPTION MODE")
+    st.sidebar.markdown("*Direct flight ID entry for quick recovery*")
+    
+    disruption_flight_id = st.sidebar.text_input(
+        "Enter flight ID (e.g., AI203)",
+        placeholder="AI203",
+        key="disruption_input"
+    )
+    
+    if st.sidebar.button("🔍 Find Alternatives", use_container_width=True):
+        if disruption_flight_id.strip():
+            st.session_state.disruption_query = disruption_flight_id.strip()
+            rerun()
+        else:
+            st.sidebar.error("Please enter a flight ID")
+
+
+def render_live_data_section():
+    """Render the live data sync and filtering section."""
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🛰️ LIVE DATA")
+    st.sidebar.markdown("*Real-time aircraft from OpenSky Network*")
+    
+    if st.sidebar.button("Sync Live Planes (OpenSky)", use_container_width=True, key="sync_opensky"):
+        with st.spinner("Fetching live aircraft from OpenSky Network..."):
+            try:
+                stats = sync_live_planes_to_db()
+                
+                if stats.get("errors") and stats["errors"] > 0:
+                    error_msg = stats.get("error_msg", "Unknown error")
+                    st.sidebar.error(f"⚠️ Sync had errors: {error_msg}")
+                else:
+                    st.sidebar.success(
+                        f"✅ Synced {stats.get('live_planes', 0)} aircraft → "
+                        f"{stats.get('materialized_flights', 0)} flights"
+                    )
+                    # Force rerun to refresh flight data
+                    rerun()
+            except Exception as e:
+                st.sidebar.error(f"❌ Sync failed: {str(e)}")
+    
+    # Data source filter
+    st.session_state.data_source_filter = st.sidebar.selectbox(
+        "Data Source Filter",
+        ["All", "Live Only", "Fake Only"],
+        key="data_source_selectbox",
+        index=["All", "Live Only", "Fake Only"].index(st.session_state.data_source_filter)
+    )
+
+
+def process_user_input(user_input: str):
+    """Process user input through agent."""
+    if not user_input.strip():
+        return
+    
+    # Add user message to chat history
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    
+    # Convert UI data source filter to database value
+    filter_map = {
+        "All": None,
+        "Live Only": "opensky",
+        "Fake Only": "fake"
+    }
+    data_source = filter_map.get(st.session_state.data_source_filter, None)
+    
+    # Get agent response
+    try:
+        agent = st.session_state.agent
+        response, ranked_flights = agent.run(user_input, data_source=data_source)
+        
+        # Store ranked flights and explanations for later rendering
+        st.session_state.last_ranked_flights = ranked_flights
+        if hasattr(agent.ranking_engine, '__dict__'):
+            explanations = {}
+            for flight, score in ranked_flights:
+                explanations[flight["flight_id"]] = agent.ranking_engine.generate_explanation(flight, score)
+            st.session_state.explanations = explanations
+        
+        # Add assistant response to chat history
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": response,
+            "flights": ranked_flights
+        })
+    
+    except Exception as e:
+        logger.error(f"Error processing input: {e}")
+        error_msg = f"❌ Error: {str(e)}"
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": error_msg,
+            "flights": []
+        })
+
+
+def main():
+    """Main Streamlit app."""
+    
+    # Initialize
+    st.session_state.agent = initialize_app()
+    db_mtime = os.path.getmtime("flights.db") if os.path.exists("flights.db") else 0
+    flight_count = load_flight_count(db_mtime, st.session_state.data_source_filter)
+    
+    # Header
+    col1, col2 = st.columns([0.7, 0.3])
+    with col1:
+        st.title("✈️ Flight Disruption Recovery Assistant")
+        st.markdown("*Your AI-powered solution for flight cancellations and delays*")
+    
+    with col2:
+        st.metric("Flights Available", flight_count)
+    
+    # Sidebar info
+    with st.sidebar:
+        st.markdown("### 📌 How to use")
+        st.markdown("""
+        1. **Chat Mode:** Ask natural questions
+           - "Show flights from Delhi to Pune"
+           - "Flights tomorrow afternoon"
+        
+        2. **Recovery Mode:** Enter cancelled flight ID
+           - Use disruption input below
+           - Get best alternatives instantly
+        
+        3. **Why this flight?**
+           - Click button on any flight
+           - See scoring breakdown
+        """)
+        
+        st.markdown("---")
+        st.markdown("### 🎯 Example Queries")
+        st.markdown("""
+        - "Flights from Mumbai to Bangalore tomorrow"
+        - "Show afternoon flights Delhi to Hyderabad"
+        - "Find alternatives for AI203"
+        - Direct flight ID: AI203
+        """)
+    
+    # Render disruption mode
+    render_disruption_mode()
+    
+    # Render live data section
+    render_live_data_section()
+    
+    # Render chat history
+    st.markdown("---")
+    
+    for msg_idx, message in enumerate(st.session_state.messages):
+        if message["role"] == "assistant" and message.get("flights"):
+            if not _looks_like_flight_list(message.get("content", "")):
+                render_chat_message(
+                    role=message["role"],
+                    content=message["content"],
+                    is_response=True
+                )
+        else:
+            render_chat_message(
+                role=message["role"],
+                content=message["content"],
+                is_response=(message["role"] == "assistant")
+            )
+        
+        # Render flights if present
+        if message.get("flights"):
+            for flight_idx, (flight, score) in enumerate(message["flights"]):
+                explanation = st.session_state.explanations.get(
+                    flight["flight_id"],
+                    "Selected as one of the best available options."
+                )
+                # Create unique ID combining message and flight index
+                unique_id = f"msg{msg_idx}_flight{flight_idx}_{flight['flight_id']}"
+                render_flight_with_explanation(
+                    flight,
+                    explanation,
+                    flight["flight_id"],
+                    unique_id=unique_id
+                )
+    
+    # Chat input
+    st.markdown("---")
+    
+    # Check if disruption mode was triggered
+    if "disruption_query" in st.session_state:
+        user_input = st.session_state.disruption_query
+        del st.session_state.disruption_query
+        process_user_input(user_input)
+        rerun()
+    else:
+        # Normal chat input
+        user_input = st.chat_input(
+            "Ask about flights... (e.g., 'Show flights from Delhi to Pune tomorrow afternoon')",
+            key="chat_input"
+        )
+        
+        if user_input:
+            process_user_input(user_input)
+            rerun()
+    
+    # Footer
+    st.markdown("---")
+    st.markdown("""
+    <div style='text-align: center; color: gray; font-size: 0.85em;'>
+    ✨ Flight Disruption Recovery Assistant | Built for Hackathon | Powered by LangGraph & Streamlit
+    </div>
+    """, unsafe_allow_html=True)
+
+
+if __name__ == "__main__":
+    main()

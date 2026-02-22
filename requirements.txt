@@ -1,2 +1,5 @@
 deep-translator
 streamlit
+fastapi
+uvicorn
+pydantic
